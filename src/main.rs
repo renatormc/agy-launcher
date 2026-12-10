@@ -4,6 +4,7 @@
 mod agy;
 mod app;
 mod config;
+#[cfg(not(windows))]
 mod integrate;
 mod keys;
 mod safety;
@@ -19,14 +20,16 @@ Uso: agy-launcher [PASTA]
 
 Sem PASTA, pergunta em qual pasta trabalhar.
 
-  --install     cria o ícone e o item no menu de contexto das pastas
-  --uninstall   remove o ícone, o item do menu e este programa
+  --install     (Linux) cria o ícone e o item no menu de contexto das pastas
+  --uninstall   (Linux) remove o ícone, o item do menu e este programa
   --version     mostra a versão";
 
 fn main() -> ExitCode {
     let arg = std::env::args_os().nth(1);
     let result = match arg.as_deref().and_then(|a| a.to_str()) {
+        #[cfg(not(windows))]
         Some("--install") => integrate::install().map_err(|e| e.to_string()),
+        #[cfg(not(windows))]
         Some("--uninstall") => integrate::uninstall().map_err(|e| e.to_string()),
         Some("--version") => {
             println!("agy-launcher {}", env!("CARGO_PKG_VERSION"));

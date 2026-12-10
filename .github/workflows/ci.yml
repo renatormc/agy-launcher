@@ -41,7 +41,8 @@ jobs:
           sha256sum agy-launcher-linux-x86_64.tar.gz > agy-launcher-linux-x86_64.tar.gz.sha256
       - name: Testar instalação e desinstalação
         run: |
-          export HOME="$(mktemp -d)"
+          HOME=$(mktemp -d)
+          export HOME
           AGY_LAUNCHER_URL="file://$PWD/dist" sh install.sh
           test -x "$HOME/.local/share/kio/servicemenus/agy-launcher.desktop"
           test -f "$HOME/.local/share/applications/agy-launcher.desktop"
@@ -65,12 +66,15 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: cargo build --locked --release
-      - name: Empacotar
+      - name: Criar o instalador
         run: |
-          New-Item -ItemType Directory dist | Out-Null
-          $file = 'agy-launcher-windows-x86_64.exe'
-          Copy-Item target/release/agy-launcher.exe "dist/$file"
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup --yes --no-progress }
+          & $iscc "/DAppVersion=$version" installer.iss
+          if ($LASTEXITCODE -ne 0) { throw 'o Inno Setup falhou' }
           Copy-Item install.ps1 dist/
+          $file = 'agy-launcher-setup.exe'
           $hash = (Get-FileHash "dist/$file" -Algorithm SHA256).Hash.ToLower()
           Set-Content "dist/$file.sha256" "$hash  $file" -Encoding ascii
       # "powershell" é o 5.1, que já vem no Windows dos usuários.
@@ -88,7 +92,8 @@ jobs:
             1..2 | ForEach-Object { Invoke-RestMethod "$env:AGY_LAUNCHER_URL/install.ps1" | Invoke-Expression }
           } finally { Stop-Process $server }
 
-          $exe = "$env:LOCALAPPDATA\Programs\agy-launcher\agy-launcher.exe"
+          $dir = "$env:LOCALAPPDATA\Programs\agy-launcher"
+          $exe = "$dir\agy-launcher.exe"
           $keys = 'Directory\shell', 'Directory\Background\shell', 'Drive\shell' |
             ForEach-Object { "HKCU:\Software\Classes\$_\agy-launcher" }
           foreach ($key in $keys) {
@@ -98,12 +103,12 @@ jobs:
           $links = 'Desktop', 'Programs' | ForEach-Object {
             Join-Path ([Environment]::GetFolderPath($_)) 'Antigravity Launcher.lnk'
           }
-          foreach ($link in $links) { if (-not (Test-Path $link)) { throw "faltou $link" } }
+          foreach ($path in @($exe) + $links) { if (-not (Test-Path $path)) { throw "faltou $path" } }
 
-          $process = Start-Process $exe -ArgumentList '--uninstall' -Wait -PassThru
-          if ($process.ExitCode -ne 0) { throw 'uninstall falhou' }
-          Start-Sleep 8
-          foreach ($path in @($keys) + $links + $exe) { if (Test-Path $path) { throw "sobrou $path" } }
+          Start-Process "$dir\unins000.exe" -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait
+          # O desinstalador termina em um processo à parte.
+          foreach ($try in 1..30) { if (Test-Path $dir) { Start-Sleep 1 } }
+          foreach ($path in @($dir) + $keys + $links) { if (Test-Path $path) { throw "sobrou $path" } }
       - uses: actions/upload-artifact@v7
         with:
           name: windows
@@ -127,4 +132,19 @@ jobs:
       - name: Publicar
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes
+          DOWNLOAD: ${{ github.server_url }}/${{ github.repository }}/releases/download/${{ github.ref_name }}
+        run: |
+          cat > notas.md <<EOF
+          ## Windows
+
+          Baixe e abra o **[instalador (agy-launcher-setup.exe)]($DOWNLOAD/agy-launcher-setup.exe)**.
+
+          ## Linux
+
+          Cole no terminal:
+
+          \`\`\`bash
+          curl -fsSL $DOWNLOAD/install.sh | bash
+          \`\`\`
+          EOF
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --notes-file notas.md --generate-notes

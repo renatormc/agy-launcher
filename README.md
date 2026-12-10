@@ -7,11 +7,22 @@ para quem não usa terminal: clique no ícone, escolha a pasta e converse.
 
 Você precisa já ter o Antigravity CLI instalado. Se não tiver, o programa avisa e abre a página oficial.
 
-**Windows** (10 versão 1809 ou mais novo) – abra o PowerShell, cole e aperte Enter:
+**Windows** (10 versão 1809 ou mais novo)
+
+1. Baixe o [instalador](https://github.com/renatormc/agy-launcher/releases/latest/download/agy-launcher-setup.exe).
+2. Abra o arquivo baixado e clique em "Avançar" até o fim.
+
+Se aparecer "O Windows protegeu o computador", clique em "Mais informações" e em "Executar assim mesmo".
+O aviso aparece porque o instalador ainda não tem assinatura digital.
+
+<details>
+<summary>Prefere instalar pelo PowerShell?</summary>
 
 ```powershell
 irm https://github.com/renatormc/agy-launcher/releases/latest/download/install.ps1 | iex
 ```
+
+</details>
 
 **Linux** (x86_64) – abra o terminal, cole e aperte Enter:
 
@@ -19,7 +30,7 @@ irm https://github.com/renatormc/agy-launcher/releases/latest/download/install.p
 curl -fsSL https://github.com/renatormc/agy-launcher/releases/latest/download/install.sh | bash
 ```
 
-Para atualizar, execute o mesmo comando de novo. Não precisa de administrador nem de `sudo`.
+Para atualizar, instale de novo por cima. Não precisa de administrador nem de `sudo`.
 
 ## Usar
 
@@ -57,6 +68,9 @@ não fica preso à pasta escolhida.
 cargo run -- /caminho/da/pasta
 cargo test
 ```
+
+O instalador do Windows é feito com o [Inno Setup 6](https://jrsoftware.org/isinfo.php) a partir do
+`installer.iss`.
 
 Todo push na `main` compila e testa no Windows e no Linux. Para publicar uma versão, mude `version` no
 `Cargo.toml`, rode `cargo check` (atualiza o `Cargo.lock`), faça o commit e envie uma tag igual:

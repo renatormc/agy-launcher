@@ -685,7 +685,9 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("agy teste ç {}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let (terminal, screen) = if cfg!(windows) {
-            run("cmd.exe", &["/c", "cd"], folder.clone())
+            // O ConPTY entrega a saída com atraso: o processo precisa durar um pouco.
+            let script = "cd&ping -n 3 127.0.0.1>nul";
+            run("cmd.exe", &["/c", script], folder.clone())
         } else {
             run("/bin/sh", &["-c", "pwd"], folder.clone())
         };
