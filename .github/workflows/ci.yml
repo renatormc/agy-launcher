@@ -1,0 +1,130 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    # Uma base antiga faz o programa funcionar também em distribuições mais velhas.
+    container: ubuntu:22.04
+    steps:
+      - name: Dependências
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl gcc git libc6-dev
+      - uses: actions/checkout@v7
+      - name: Rust
+        run: |
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --component clippy,rustfmt
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --locked --release
+      - name: Empacotar
+        run: |
+          mkdir dist
+          tar -czf dist/agy-launcher-linux-x86_64.tar.gz -C target/release agy-launcher
+          cp install.sh dist/
+          cd dist
+          sha256sum agy-launcher-linux-x86_64.tar.gz > agy-launcher-linux-x86_64.tar.gz.sha256
+      - name: Testar instalação e desinstalação
+        run: |
+          export HOME="$(mktemp -d)"
+          AGY_LAUNCHER_URL="file://$PWD/dist" sh install.sh
+          test -x "$HOME/.local/share/kio/servicemenus/agy-launcher.desktop"
+          test -f "$HOME/.local/share/applications/agy-launcher.desktop"
+          "$HOME/.local/bin/agy-launcher" --uninstall
+          test -z "$(find "$HOME" -type f)"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux
+          path: dist/
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --locked --release
+      - name: Empacotar
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          $file = 'agy-launcher-windows-x86_64.exe'
+          Copy-Item target/release/agy-launcher.exe "dist/$file"
+          Copy-Item install.ps1 dist/
+          $hash = (Get-FileHash "dist/$file" -Algorithm SHA256).Hash.ToLower()
+          Set-Content "dist/$file.sha256" "$hash  $file" -Encoding ascii
+      # "powershell" é o 5.1, que já vem no Windows dos usuários.
+      - name: Testar instalação e desinstalação
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $server = Start-Process python -ArgumentList '-m http.server 8123 --bind 127.0.0.1 --directory dist' -PassThru -WindowStyle Hidden
+          $env:AGY_LAUNCHER_URL = 'http://127.0.0.1:8123'
+          try {
+            foreach ($try in 1..20) {
+              try { Invoke-WebRequest -UseBasicParsing $env:AGY_LAUNCHER_URL | Out-Null; break } catch { Start-Sleep 1 }
+            }
+            # A segunda vez testa a atualização por cima.
+            1..2 | ForEach-Object { Invoke-RestMethod "$env:AGY_LAUNCHER_URL/install.ps1" | Invoke-Expression }
+          } finally { Stop-Process $server }
+
+          $exe = "$env:LOCALAPPDATA\Programs\agy-launcher\agy-launcher.exe"
+          $keys = 'Directory\shell', 'Directory\Background\shell', 'Drive\shell' |
+            ForEach-Object { "HKCU:\Software\Classes\$_\agy-launcher" }
+          foreach ($key in $keys) {
+            $command = (Get-ItemProperty "$key\command").'(default)'
+            if ($command -ne "`"$exe`" `"%V\.`"") { throw "comando errado em ${key}: $command" }
+          }
+          $links = 'Desktop', 'Programs' | ForEach-Object {
+            Join-Path ([Environment]::GetFolderPath($_)) 'Antigravity Launcher.lnk'
+          }
+          foreach ($link in $links) { if (-not (Test-Path $link)) { throw "faltou $link" } }
+
+          $process = Start-Process $exe -ArgumentList '--uninstall' -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw 'uninstall falhou' }
+          Start-Sleep 8
+          foreach ($path in @($keys) + $links + $exe) { if (Test-Path $path) { throw "sobrou $path" } }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Conferir se a tag é igual à versão do Cargo.toml
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publicar
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes
