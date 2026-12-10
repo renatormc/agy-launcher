@@ -3,6 +3,9 @@
 use crate::{
     agy,
     config::Config,
+    install::{self, InstallScreen},
+    profiles::{PendingLogin, Store},
+    profiles_ui::{self, ProfilesScreen},
     safety,
     term::{Command, Terminal},
 };
@@ -18,14 +21,18 @@ use std::{
 
 const TITLE: &str = "Antigravity";
 const ACCENT: Color32 = Color32::from_rgb(0x52, 0x5c, 0xf0);
-const WARNING: Color32 = Color32::from_rgb(0xff, 0xc7, 0x77);
+pub const SUCCESS: Color32 = Color32::from_rgb(0x8b, 0xd4, 0x9c);
+pub const WARNING: Color32 = Color32::from_rgb(0xff, 0xc7, 0x77);
 
 enum Screen {
     Home,
-    AgyMissing(PathBuf),
+    Install(InstallScreen),
     RiskNotice(PathBuf),
     CriticalFolder(PathBuf, &'static str),
     Session(PathBuf, Terminal),
+    Profiles(ProfilesScreen),
+    /// O terminal vem antes para o agy ser encerrado antes de o login ser desfeito.
+    Login(Terminal, PendingLogin),
 }
 
 enum Action {
@@ -34,15 +41,23 @@ enum Action {
     AcceptRisk(PathBuf),
     OpenCritical(PathBuf),
     Home,
+    Installed,
+    Profiles,
+    Login(PendingLogin),
+    LoginEnded,
+    CancelLogin,
 }
 
 pub struct App {
     config: Config,
     screen: Screen,
     error: Option<String>,
+    info: Option<&'static str>,
     /// Resposta do seletor de pastas do sistema, enquanto ele está aberto.
     picker: Option<mpsc::Receiver<Option<PathBuf>>>,
     logo: Option<egui::TextureHandle>,
+    /// Conta em uso, mostrada na tela inicial.
+    account: String,
 }
 
 impl App {
@@ -57,11 +72,15 @@ impl App {
             config: Config::load(),
             screen: Screen::Home,
             error: None,
+            info: None,
             picker: None,
             logo: load_logo(ctx),
+            account: account(),
         };
         if let Some(folder) = folder {
             app.open(ctx, &folder, false);
+        } else if agy::find().is_none() {
+            app.screen = Screen::Install(InstallScreen::new(None));
         }
         app
     }
@@ -69,6 +88,7 @@ impl App {
     /// Abre a pasta, passando antes pelos avisos que ainda forem necessários.
     fn open(&mut self, ctx: &egui::Context, folder: &Path, critical_confirmed: bool) {
         self.error = None;
+        self.info = None;
         self.screen = Screen::Home;
         let folder = match dunce::canonicalize(folder) {
             Ok(path) if path.is_dir() => path,
@@ -80,7 +100,7 @@ impl App {
             }
         };
         let Some(program) = agy::find() else {
-            self.screen = Screen::AgyMissing(folder);
+            self.screen = Screen::Install(InstallScreen::new(Some(folder)));
             return;
         };
         if !self.config.risk_accepted {
@@ -92,17 +112,7 @@ impl App {
             return;
         }
 
-        let mut env = HashMap::new();
-        if let Some(path) = agy::child_path(&program) {
-            env.insert("PATH".into(), path.to_string_lossy().into_owned());
-        }
-        let command = Command {
-            program,
-            args: agy::ARGS.iter().map(|arg| arg.to_string()).collect(),
-            folder: folder.clone(),
-            env,
-        };
-        match Terminal::spawn(command, ctx.clone()) {
+        match spawn(ctx, program, agy::ARGS, folder.clone()) {
             Ok(terminal) => {
                 self.config.add_recent(&folder);
                 self.config.save();
@@ -116,6 +126,53 @@ impl App {
                 self.error = Some(format!("Não foi possível iniciar o Antigravity: {error}"));
             }
         }
+    }
+
+    fn show_profiles(&mut self, message: Option<Result<String, String>>) {
+        match Store::open() {
+            Ok(store) => self.screen = Screen::Profiles(ProfilesScreen::new(store, message)),
+            Err(error) => self.error = Some(format!("Não foi possível abrir os perfis: {error}")),
+        }
+    }
+
+    /// Se algo falhar, `pending` é descartado e o login anterior volta.
+    fn login(&mut self, ctx: &egui::Context, pending: PendingLogin) {
+        let result = agy::find()
+            .ok_or_else(|| "o Antigravity não está instalado".to_owned())
+            .and_then(|program| {
+                spawn(ctx, program, agy::LOGIN_ARGS, std::env::temp_dir())
+                    .map_err(|error| error.to_string())
+            });
+        match result {
+            Ok(terminal) => self.screen = Screen::Login(terminal, pending),
+            Err(error) => {
+                drop(pending);
+                self.show_profiles(Some(Err(format!(
+                    "Não foi possível abrir o login: {error}."
+                ))));
+            }
+        }
+    }
+
+    fn end_login(&mut self, cancelled: bool) {
+        let Screen::Login(terminal, pending) = std::mem::replace(&mut self.screen, Screen::Home)
+        else {
+            return;
+        };
+        drop(terminal);
+        let name = pending.name().to_owned();
+        let message = if cancelled {
+            drop(pending);
+            Err("Login cancelado. A conta anterior continua conectada.".to_owned())
+        } else {
+            match pending.finish() {
+                Ok(()) => Ok(format!(
+                    "Conta salva no perfil “{name}”, que agora está em uso."
+                )),
+                Err(error) => Err(format!("O login não foi concluído: {error}.")),
+            }
+        };
+        self.show_profiles(Some(message));
     }
 
     fn pick_folder(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
@@ -140,6 +197,15 @@ impl App {
 
     fn home(&self, ui: &mut Ui) -> Option<Action> {
         let mut action = None;
+        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+            if ui
+                .add_enabled(self.picker.is_none(), Button::new(&self.account))
+                .on_hover_text("Salvar e trocar contas do Antigravity")
+                .clicked()
+            {
+                action = Some(Action::Profiles);
+            }
+        });
         ui.vertical_centered(|ui| {
             ui.add_space(ui.available_height() * 0.1);
             if let Some(logo) = &self.logo {
@@ -147,6 +213,9 @@ impl App {
             }
             ui.heading(RichText::new("Em qual pasta você quer trabalhar?").size(24.0));
             ui.label("O Antigravity vai ler e alterar os arquivos da pasta escolhida.");
+            if let Some(info) = self.info {
+                ui.colored_label(SUCCESS, info);
+            }
             ui.add_space(8.0);
             let picking = self.picker.is_some();
             let text = if picking {
@@ -204,15 +273,34 @@ impl eframe::App for App {
         let panel = CentralPanel::default()
             .frame(Frame::central_panel(ui.style()).inner_margin(Margin::same(24)));
         let clicked = match &mut self.screen {
-            Screen::Session(folder, terminal) => session(ui, folder, terminal),
+            Screen::Session(folder, terminal) => session(ui, folder, terminal, &self.account),
             Screen::Home => panel.show(ui, |ui| self.home(ui)).inner,
-            Screen::AgyMissing(folder) => panel.show(ui, |ui| agy_missing(ui, folder)).inner,
+            Screen::Install(screen) => {
+                panel
+                    .show(ui, |ui| screen.ui(ui))
+                    .inner
+                    .map(|event| match event {
+                        install::Event::Back => Action::Home,
+                        install::Event::Ready(Some(folder)) => Action::Open(folder),
+                        install::Event::Ready(None) => Action::Installed,
+                    })
+            }
             Screen::RiskNotice(folder) => panel.show(ui, |ui| risk_notice(ui, folder)).inner,
             Screen::CriticalFolder(folder, reason) => {
                 panel
                     .show(ui, |ui| critical_folder(ui, folder, reason))
                     .inner
             }
+            Screen::Profiles(screen) => {
+                panel
+                    .show(ui, |ui| screen.ui(ui))
+                    .inner
+                    .map(|event| match event {
+                        profiles_ui::Event::Back => Action::Home,
+                        profiles_ui::Event::Login(pending) => Action::Login(pending),
+                    })
+            }
+            Screen::Login(terminal, pending) => login(ui, terminal, pending.name()),
         };
 
         match clicked.or(action) {
@@ -226,15 +314,89 @@ impl eframe::App for App {
             }
             Some(Action::Home) => {
                 self.error = None;
+                self.account = account();
                 self.screen = Screen::Home;
                 ctx.send_viewport_cmd(ViewportCommand::Title(TITLE.into()));
             }
+            Some(Action::Installed) => {
+                self.info = Some(
+                    "Antigravity instalado! Escolha uma pasta para começar. Na primeira vez, ele \
+                     pede para entrar na sua conta Google.",
+                );
+                self.screen = Screen::Home;
+            }
+            Some(Action::Profiles) => {
+                ctx.send_viewport_cmd(ViewportCommand::Title(TITLE.into()));
+                self.show_profiles(None);
+            }
+            Some(Action::Login(pending)) => self.login(&ctx, pending),
+            Some(Action::LoginEnded) => self.end_login(false),
+            Some(Action::CancelLogin) => self.end_login(true),
             None => {}
         }
     }
 }
 
-fn session(ui: &mut Ui, folder: &Path, terminal: &mut Terminal) -> Option<Action> {
+fn spawn(
+    ctx: &egui::Context,
+    program: PathBuf,
+    args: &[&str],
+    folder: PathBuf,
+) -> std::io::Result<Terminal> {
+    let mut env = HashMap::new();
+    if let Some(path) = agy::child_path(&program) {
+        env.insert("PATH".into(), path.to_string_lossy().into_owned());
+    }
+    let command = Command {
+        program,
+        args: args.iter().map(|arg| arg.to_string()).collect(),
+        folder,
+        env,
+    };
+    Terminal::spawn(command, ctx.clone())
+}
+
+/// Texto do botão que abre os perfis.
+fn account() -> String {
+    let status = Store::open().and_then(|store| store.status());
+    match status.map(|status| (status.current, status.email)) {
+        Ok((Some(name), _)) => format!("Perfil: {name}"),
+        Ok((None, Some(email))) => format!("Conta: {email}"),
+        _ => "Perfis".to_owned(),
+    }
+}
+
+fn login(ui: &mut Ui, terminal: &mut Terminal, name: &str) -> Option<Action> {
+    let mut action = None;
+    let bar = Frame::side_top_panel(ui.style()).inner_margin(Margin::symmetric(12, 6));
+    Panel::top("login").frame(bar).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Cancelar").clicked() {
+                    action = Some(Action::CancelLogin);
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.strong(format!("Entre na conta do perfil “{name}”"));
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("Continue no navegador que vai abrir.").weak(),
+                        )
+                        .truncate(),
+                    );
+                });
+            });
+        });
+    });
+    CentralPanel::default()
+        .frame(Frame::new().fill(crate::term::BACKGROUND).inner_margin(6))
+        .show(ui, |ui| terminal.ui(ui));
+    if terminal.exit_status().is_some() {
+        action = action.or(Some(Action::LoginEnded));
+    }
+    action
+}
+
+fn session(ui: &mut Ui, folder: &Path, terminal: &mut Terminal, account: &str) -> Option<Action> {
     let mut action = None;
     let bar = Frame::side_top_panel(ui.style()).inner_margin(Margin::symmetric(12, 6));
     Panel::top("barra").frame(bar).show(ui, |ui| {
@@ -249,6 +411,13 @@ fn session(ui: &mut Ui, folder: &Path, terminal: &mut Terminal) -> Option<Action
                 {
                     eprintln!("não foi possível abrir outra janela: {error}");
                 }
+                // Trocar de conta com o agy aberto misturaria os logins.
+                ui.menu_button(account, |ui| {
+                    ui.label("Para trocar de perfil, esta conversa precisa ser encerrada.");
+                    if ui.button("Encerrar e abrir os perfis").clicked() {
+                        action = Some(Action::Profiles);
+                    }
+                });
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     ui.strong(folder_name(folder));
                     ui.add(
@@ -282,26 +451,6 @@ fn session(ui: &mut Ui, folder: &Path, terminal: &mut Terminal) -> Option<Action
         .frame(Frame::new().fill(crate::term::BACKGROUND).inner_margin(6))
         .show(ui, |ui| terminal.ui(ui));
     action
-}
-
-fn agy_missing(ui: &mut Ui, folder: &Path) -> Option<Action> {
-    notice(
-        ui,
-        "O Antigravity não está instalado",
-        &[
-            "Este programa abre o Antigravity CLI (agy), mas não o encontrei neste computador.",
-            "Siga as instruções da página oficial para instalar e depois clique em “Já instalei”.",
-        ],
-        |ui| {
-            if ui.add(primary("Abrir página de instalação")).clicked() {
-                ui.ctx().open_url(egui::OpenUrl::new_tab(agy::INSTALL_URL));
-            }
-            if ui.button("Já instalei").clicked() {
-                return Some(Action::Open(folder.to_path_buf()));
-            }
-            ui.button("Voltar").clicked().then_some(Action::Home)
-        },
-    )
 }
 
 fn risk_notice(ui: &mut Ui, folder: &Path) -> Option<Action> {
@@ -346,12 +495,12 @@ fn critical_folder(ui: &mut Ui, folder: &Path, reason: &str) -> Option<Action> {
     )
 }
 
-fn notice(
+pub fn notice<T>(
     ui: &mut Ui,
     title: &str,
     paragraphs: &[&str],
-    buttons: impl FnOnce(&mut Ui) -> Option<Action>,
-) -> Option<Action> {
+    buttons: impl FnOnce(&mut Ui) -> Option<T>,
+) -> Option<T> {
     const WIDTH: f32 = 560.0;
     let margin = ((ui.available_width() - WIDTH) / 2.0).max(0.0);
     ui.add_space(ui.available_height() * 0.2);
@@ -378,7 +527,7 @@ fn load_logo(ctx: &egui::Context) -> Option<egui::TextureHandle> {
     Some(ctx.load_texture("logo", image, egui::TextureOptions::LINEAR))
 }
 
-fn primary(text: &str) -> Button<'_> {
+pub fn primary(text: &str) -> Button<'_> {
     Button::new(RichText::new(text).size(16.0).color(Color32::WHITE)).fill(ACCENT)
 }
 

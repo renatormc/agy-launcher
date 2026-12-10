@@ -13,56 +13,16 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  linux:
-    runs-on: ubuntu-latest
-    # Uma base antiga faz o programa funcionar também em distribuições mais velhas.
-    container: ubuntu:22.04
-    steps:
-      - name: Dependências
-        run: |
-          apt-get update
-          apt-get install -y --no-install-recommends ca-certificates curl gcc git libc6-dev
-      - uses: actions/checkout@v7
-      - name: Rust
-        run: |
-          curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --component clippy,rustfmt
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
-      - run: cargo build --locked --release
-      - name: Empacotar
-        run: |
-          mkdir dist
-          tar -czf dist/agy-launcher-linux-x86_64.tar.gz -C target/release agy-launcher
-          cp install.sh dist/
-          cd dist
-          sha256sum agy-launcher-linux-x86_64.tar.gz > agy-launcher-linux-x86_64.tar.gz.sha256
-      - name: Testar instalação e desinstalação
-        run: |
-          HOME=$(mktemp -d)
-          export HOME
-          AGY_LAUNCHER_URL="file://$PWD/dist" sh install.sh
-          test -x "$HOME/.local/share/kio/servicemenus/agy-launcher.desktop"
-          test -f "$HOME/.local/share/applications/agy-launcher.desktop"
-          "$HOME/.local/bin/agy-launcher" --uninstall
-          test -z "$(find "$HOME" -type f)"
-      - uses: actions/upload-artifact@v7
-        with:
-          name: linux
-          path: dist/
-          if-no-files-found: error
-
   windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
       - name: Rust
         run: |
-          rustup toolchain install stable --profile minimal --component clippy
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
           rustup default stable
       - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: cargo build --locked --release
@@ -117,7 +77,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, windows]
+    needs: windows
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -135,16 +95,6 @@ jobs:
           DOWNLOAD: ${{ github.server_url }}/${{ github.repository }}/releases/download/${{ github.ref_name }}
         run: |
           cat > notas.md <<EOF
-          ## Windows
-
           Baixe e abra o **[instalador (agy-launcher-setup.exe)]($DOWNLOAD/agy-launcher-setup.exe)**.
-
-          ## Linux
-
-          Cole no terminal:
-
-          \`\`\`bash
-          curl -fsSL $DOWNLOAD/install.sh | bash
-          \`\`\`
           EOF
           gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --notes-file notas.md --generate-notes

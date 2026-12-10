@@ -100,17 +100,13 @@ impl Terminal {
         let mut env = command.env;
         env.insert("TERM".into(), "xterm-256color".into());
         env.insert("COLORTERM".into(), "truecolor".into());
-        let mut program = command.program.to_string_lossy().into_owned();
-        if cfg!(windows) {
-            // O caminho vira parte da linha de comando e pode ter espaços.
-            program = format!("\"{program}\"");
-        }
+        // O caminho vira parte da linha de comando e pode ter espaços.
+        let program = format!("\"{}\"", command.program.to_string_lossy());
         let options = tty::Options {
             shell: Some(tty::Shell::new(program, command.args)),
             working_directory: Some(command.folder),
             drain_on_exit: true,
             env,
-            #[cfg(windows)]
             escape_args: true,
         };
 
@@ -679,18 +675,14 @@ mod tests {
         (terminal, screen)
     }
 
-    /// Executa um processo real em um PTY (ConPTY no Windows), em pasta com espaço e acento.
+    /// Executa um processo real no ConPTY, em pasta com espaço e acento.
     #[test]
     fn runs_program_in_folder() {
         let folder = std::env::temp_dir().join(format!("agy teste ç {}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
-        let (terminal, screen) = if cfg!(windows) {
-            // O ConPTY entrega a saída com atraso: o processo precisa durar um pouco.
-            let script = "cd&ping -n 3 127.0.0.1>nul";
-            run("cmd.exe", &["/c", script], folder.clone())
-        } else {
-            run("/bin/sh", &["-c", "pwd"], folder.clone())
-        };
+        // O ConPTY entrega a saída com atraso: o processo precisa durar um pouco.
+        let script = "cd&ping -n 3 127.0.0.1>nul";
+        let (terminal, screen) = run("cmd.exe", &["/c", script], folder.clone());
         std::fs::remove_dir(&folder).ok();
         assert!(screen.contains("agy teste"), "{screen}");
         assert_eq!(terminal.exit_status(), Some(true));
@@ -698,11 +690,7 @@ mod tests {
 
     #[test]
     fn reports_failure() {
-        let (terminal, _) = if cfg!(windows) {
-            run("cmd.exe", &["/c", "exit 3"], std::env::temp_dir())
-        } else {
-            run("/bin/sh", &["-c", "exit 3"], std::env::temp_dir())
-        };
+        let (terminal, _) = run("cmd.exe", &["/c", "exit 3"], std::env::temp_dir());
         assert_eq!(terminal.exit_status(), Some(false));
     }
 
